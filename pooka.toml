@@ -1,0 +1,14 @@
+name = "feedbag"
+version = "1.0.0"
+description = "Atom and RSS feeds and sitemaps for Pooka, escaped correctly and served with ETags"
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "feedbag" }
+links = [
+  { title = "Issues", href = "https://github.com/peregrinefinch/feedbag/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+pooka_http = ">= 1.0.0 and < 2.0.0"

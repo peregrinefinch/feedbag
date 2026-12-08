@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module feedbag_test
+
+import feedbag.{Entry, Feed, Location}
+import pooka/http
+import pooka/list
+import pooka/string
+
+_entry(title: String, published: String) -> Entry {
+  Entry(
+    "https://notes.example/posts/1",
+    "https://notes.example/posts/1",
+    title,
+    "A summary",
+    "<p>Body &amp; more</p>",
+    published,
+    "2026-12-04T09:30:00Z"
+  )
+}
+
+_feed(entries: List(Entry)) -> Feed {
+  Feed(
+    "https://notes.example/feed.xml",
+    "https://notes.example",
+    "Notes & queries",
+    "",
+    "Ada",
+    "2026-12-04T09:30:00Z",
+    entries
+  )
+}
+
+test "links join the site and a path" {
+  assert feedbag.link("https://blog.example", "/posts/owl") == "https://blog.example/posts/owl"
+  assert feedbag.link("https://blog.example", "posts/owl") == "https://blog.example/posts/owl"
+}
+
+test "an Atom feed has its links, times and escaped text" {
+  let assert Ok(atom) = feedbag.atom(
+    _feed([_entry("Owls < cats", "2026-12-03")])
+  )
+  assert string.starts_with(
+    atom,
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+  )
+  assert string.contains(atom, "<title>Notes &amp; queries</title>")
+  assert string.contains(
+    atom,
+    "<link rel=\"self\" type=\"application/atom+xml\" href=\"https://notes.example/feed.xml\"/>"
+  )
+  assert string.contains(atom, "<title>Owls &lt; cats</title>")
+  assert string.contains(atom, "<published>2026-12-03T00:00:00Z</published>")
+  assert string.contains(
+    atom,
+    "<content type=\"html\">&lt;p&gt;Body &amp;amp; more&lt;/p&gt;</content>"
+  )
+  assert !string.contains(atom, "<subtitle>")
+}
+
+test "an RSS feed dates items the RSS way" {
+  let assert Ok(rss) = feedbag.rss(
+    _feed([_entry("Owls", "2026-12-03T10:00:00+02:00")])
+  )
+  assert string.contains(rss, "<rss version=\"2.0\"")
+  assert string.contains(
+    rss,
+    "<pubDate>Thu, 03 Dec 2026 08:00:00 GMT</pubDate>"
+  )
+  assert string.contains(
+    rss,
+    "<guid isPermaLink=\"true\">https://notes.example/posts/1</guid>"
+  )
+  // With no subtitle the title describes the channel.
+  assert string.contains(rss, "<description>Notes &amp; queries</description>")
+}
+
+test "relative addresses and bad dates are refused" {
+  let relative = Feed(
+    "/feed.xml",
+    "https://notes.example",
+    "Notes",
+    "",
+    "Ada",
+    "2026-12-04",
+    []
+  )
+  assert feedbag.atom(relative) == Error(
+    "Feeds and sitemaps need absolute URLs, and /feed.xml is not one"
+  )
+  assert feedbag.rss(_feed([_entry("Owls", "03/12/2026")])) == Error(
+    "Use a date like 2026-12-03 or 2026-12-03T09:30:00Z, not 03/12/2026"
+  )
+  assert feedbag.rfc3339("2026-02-30") == Error(
+    "Use a date like 2026-12-03 or 2026-12-03T09:30:00Z, not 2026-02-30"
+  )
+}
+
+test "times are written in UTC" {
+  assert feedbag.rfc3339("2026-12-03 09:30:00") == Ok("2026-12-03T09:30:00Z")
+  assert feedbag.rfc3339("2026-12-03T01:30:00+02:00") == Ok(
+    "2026-12-02T23:30:00Z"
+  )
+  assert feedbag.rfc822("2026-12-06") == Ok("Sun, 06 Dec 2026 00:00:00 GMT")
+}
+
+test "XML escaping drops characters XML cannot hold" {
+  assert feedbag.xml("a & b < c > d \"e\" 'f'") == "a &amp; b &lt; c &gt; d &quot;e&quot; &apos;f&apos;"
+  assert feedbag.xml("bell\u{0007}tab\tline\n") == "belltab\tline\n"
+  assert feedbag.xml("café 🦉") == "café 🦉"
+}
+
+test "a sitemap lists locations with their last change" {
+  let assert Ok(map) = feedbag.sitemap([
+    Location("https://notes.example/", Some("2026-12-04T23:30:00-02:00")),
+    Location("https://notes.example/about?a=1&b=2", None),
+  ])
+  assert map == "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>https://notes.example/</loc><lastmod>2026-12-05</lastmod></url><url><loc>https://notes.example/about?a=1&amp;b=2</loc></url></urlset>\n"
+}
+
+test "a sitemap holds at most 50,000 locations" {
+  let many = list.repeat(Location("https://notes.example/", None), 50001)
+  assert feedbag.sitemap(many) == Error(
+    "A sitemap holds at most 50,000 locations; split it with sitemap_index"
+  )
+}
+
+test "a sitemap index lists other sitemaps" {
+  assert feedbag.sitemap_index(
+    ["https://notes.example/app.xml", "https://notes.example/site.xml"]
+  ) == Ok(
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><sitemap><loc>https://notes.example/app.xml</loc></sitemap><sitemap><loc>https://notes.example/site.xml</loc></sitemap></sitemapindex>\n"
+  )
+  let assert Error(_) = feedbag.sitemap_index(["app.xml"])
+}
+
+test "responses carry an ETag and answer 304 when nothing changed" {
+  let assert Ok(request) = http.get("https://notes.example/feed.xml")
+  let feed = _feed([_entry("Owls", "2026-12-03")])
+  let first = feedbag.atom_response(request, feed)
+  assert first.status == 200
+  assert first.header("content-type") == Some(
+    "application/atom+xml; charset=utf-8"
+  )
+  assert first.header("cache-control") == Some("public, max-age=300")
+  let assert Some(tag) = first.header("etag")
+  let again = feedbag.atom_response(
+    request.with_header("if-none-match", "\"old\", " + tag),
+    feed
+  )
+  assert again.status == 304
+  assert again.body == <<>>
+  let changed = feedbag.atom_response(
+    request.with_header("if-none-match", tag),
+    _feed([_entry("Cats", "2026-12-03")])
+  )
+  assert changed.status == 200
+  assert feedbag.rss_response(request, feed).header("content-type") == Some(
+    "application/rss+xml; charset=utf-8"
+  )
+}
+
+test "a document that fails to build is a server error" {
+  let assert Ok(request) = http.get("https://notes.example/feed.xml")
+  let response = feedbag.rss_response(request, _feed([_entry("Owls", "soon")]))
+  assert response.status == 500
+}
